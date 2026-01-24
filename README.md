@@ -100,15 +100,6 @@ nohup python run_scripts/train_cc.py -e exp_specs/mpe/tag/cc_mpe_tag_medium_repl
 nohup python run_scripts/train_cc.py -e exp_specs/mpe/tag/cc_mpe_tag_random.yaml -g 2 > logs/tag_random.log 2>&1 &
 ```
 
-### Configuration Files
-
-| Environment | Dataset | Config |
-|-------------|---------|--------|
-| simple_tag | medium | `exp_specs/mpe/tag/cc_mpe_tag_medium.yaml` |
-| simple_tag | medium-replay | `exp_specs/mpe/tag/cc_mpe_tag_medium_replay.yaml` |
-| simple_tag | random | `exp_specs/mpe/tag/cc_mpe_tag_random.yaml` |
-| simple_spread | medium | `exp_specs/mpe/spread/cc_mpe_spread.yaml` |
-| simple_world | medium | `exp_specs/mpe/world/cc_mpe_world_medium.yaml` |
 
 ## Project Structure
 
