@@ -1,0 +1,112 @@
+meta_data:
+  exp_name: "cc_mpe_tag"
+  script_path: "run_scripts/train_cc.py"
+  num_workers: 1
+
+variables:
+constants:
+  vae_weight: 0.1
+  bc_weight: 2.0        # 增加行为克隆权重
+  q_weight: 0.5         # 减少Q学习权重
+  policy_weight: 1.0    # 减少策略优化权重
+  diversity_weight: 0.8
+  q_lr: 0.005          # 降低Q学习率
+  q_pattern_lr: 0.005  # 降低模式Q学习率
+  q_pretrain_steps: 3000  # 减少预训练步数
+  learning_rate: 0.001  # 大幅降低主学习率
+
+  # VAE 预训练参数
+  vae_pretrain_steps: 1000
+  vae_learning_rate: 0.001
+
+  n_steps_per_epoch: 1000
+  n_train_steps: 20000
+  batch_size: 512       # 增加批次大小
+  gradient_accumulate_every: 1  # 减少梯度累积
+  ema_decay: 0.999
+  update_ema_every: 1
+
+  # misc
+  seed: 100
+  job_name: "{dataset}/9-22_2030-gpu4_hh_{history_horizon}-diff_{use_ddim_sample}_{n_diffusion_steps}_{n_ddim_steps}_{hidden_dim}_{backbone_hidden_dim}_-{seed}"
+  horizon: 2
+  returns_scale: 1000
+  env_type: "mpe"
+  n_agents: 3
+  use_action: True
+  discrete_action: False
+  decentralized_execution: True
+  use_zero_padding: True
+  pred_future_padding: True
+
+  # model - use DiffusionBackbone for testing
+  model: "models.DiffusionBackbone"
+  diffusion: "models.CCDiffusion"
+  history_horizon: 2
+  n_diffusion_steps: 50   # 减少扩散步数
+  use_ddim_sample: True
+  n_ddim_steps: 15        # 减少DDIM步数
+
+  returns_condition: True
+  predict_epsilon: True
+  hidden_dim: 64          # 减少隐藏维度
+  condition_dropout: 0.15
+  condition_guidance_w: 1.2  # 降低条件引导权重
+  clip_denoised: True
+  renderer: "utils.MPERenderer"
+
+  trajectory_latent_dim: 64   # 减少轨迹潜在维度
+  pattern_latent_dim: 64      # 减少模式潜在维度
+  action_latent_dim: 32
+  pattern_num_layers: 4
+  pattern_dropout: 0.05
+  
+  # DiffusionBackbone specific parameters
+  backbone_layers: 3
+  backbone_hidden_dim: 64     # 减少主干隐藏维度
+  
+  # TrajectoryEncoder sequence model parameters
+  trajectory_sequence_model: "transformer"
+  trajectory_num_layers: 3
+  trajectory_num_heads: 4
+  trajectory_dropout: 0.1
+  
+  use_behavior_cloning: true
+
+  # dataset
+  loader: "datasets.VAESequenceDataset"
+  normalizer: "CDFNormalizer"
+  dataset: "simple_tag-medium-replay"
+  max_n_episodes: 200000
+  preprocess_fns: []
+  use_padding: True
+  discount: 0.99
+  max_path_length: 25
+  termination_penalty: 0.0
+  include_returns: true
+  include_env_ts: true
+
+  # training
+  log_freq: 200          # 更频繁的日志记录
+  save_freq: 500         # 更频繁的保存
+  sample_freq: 0 
+  n_saves: 5
+  save_parallel: False
+  n_reference: 3
+  save_checkpoints: True 
+
+  # eval - using VAE evaluator
+  evaluator: "utils.VAEDiffusionEvaluator"
+  num_eval: 30
+  num_envs: 10
+  eval_freq: 1000         # 更频繁的评估
+  test_ret: 1.0
+  vae_learning_rate: 0.001
+
+  # Offline RL Trainer parameters
+  target_update_freq: 10     # 增加目标网络更新频率
+  target_update_tau: 0.005   # 降低目标网络更新率
+  n_target_q_functions: 4    # 减少Q函数数量
+  beta: 0.1                  # 降低保守性参数
+  # load checkpoint
+  continue_training: false

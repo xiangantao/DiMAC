@@ -1,0 +1,117 @@
+# 用SOTA的mpe_spread-expert的参数，继续跑mpe_spread-medium-replay实验
+meta_data:
+  exp_name: "cc_mpe_spread"
+  script_path: "run_scripts/train_cc.py"
+  num_workers: 1
+
+variables:
+constants:
+  vae_weight: 0.05
+  bc_weight: 1.0
+  joint_bc_weight: 0.5
+  individual_q_weight: 1
+  q_weight: 1.0  # Weight for Q-learning loss
+  policy_weight: 3.0  # Weight for policy optimization loss
+  diversity_weight: 1.0
+  q_lr: 0.001
+  q_pattern_lr: 0.0005
+  q_pretrain_steps: 3000
+  learning_rate: 0.00001
+  critic_update_freq: 100  # 每100步更新一次Critic
+
+  # VAE 预训练参数
+  vae_pretrain_steps: 2000
+  vae_learning_rate: 0.001
+  vae_beta: 1.0
+
+  n_steps_per_epoch: 1000
+  n_train_steps: 20000
+  batch_size: 1024
+  gradient_accumulate_every: 1
+  ema_decay: 0.995
+  update_ema_every: 1
+
+  # misc
+  seed: 100
+  job_name: "{dataset}/10-21_1016-gpu4_hh_{history_horizon}-diff_{use_ddim_sample}_{n_diffusion_steps}_{n_ddim_steps}_{hidden_dim}_{backbone_hidden_dim}_-{seed}"
+  horizon: 1
+  returns_scale: 700
+  env_type: "mpe"
+  n_agents: 3
+  use_action: True
+  discrete_action: False
+  decentralized_execution: True
+  use_zero_padding: True
+  pred_future_padding: True
+
+  # model - use DiffusionBackbone for testing
+  model: "models.DiffusionBackbone"
+  diffusion: "models.CCDiffusion"
+  history_horizon: 1
+  n_diffusion_steps: 50
+  use_ddim_sample: True
+  n_ddim_steps: 10
+
+  returns_condition: False
+  predict_epsilon: True
+  hidden_dim: 64
+  condition_dropout: 0.25
+  condition_guidance_w: 1.2
+  clip_denoised: True
+  renderer: "utils.MPERenderer"
+
+  trajectory_latent_dim: 64
+  pattern_latent_dim: 64
+  action_latent_dim: 16
+  pattern_num_layers: 3
+  pattern_dropout: 0.2
+  
+  # DiffusionBackbone specific parameters
+  backbone_layers: 2
+  backbone_hidden_dim: 64
+  
+  # TrajectoryEncoder sequence model parameters
+  trajectory_sequence_model: "transformer"  # Options: "transformer", "lstm", "gru"
+  trajectory_num_layers: 2
+  trajectory_num_heads: 2
+  trajectory_dropout: 0.4
+  
+  use_behavior_cloning: true
+
+  # dataset
+  loader: "datasets.VAESequenceDataset"
+  normalizer: "CDFNormalizer"
+  dataset: "simple_spread-medium-replay"
+  max_n_episodes: 200000
+  preprocess_fns: []
+  use_padding: True
+  discount: 0.99
+  max_path_length: 25
+  termination_penalty: 0.0
+  include_returns: true
+  include_env_ts: true
+
+  # training
+  log_freq: 500
+  save_freq: 1000
+  sample_freq: 0 
+  n_saves: 5
+  save_parallel: False
+  n_reference: 3
+  save_checkpoints: True 
+
+  # eval - using VAE evaluator
+  evaluator: "utils.VAEDiffusionEvaluator"  # CHANGED: Use VAE-specific evaluator
+  num_eval: 30
+  num_envs: 10
+  eval_freq: 1000
+  test_ret: 1.0
+  vae_learning_rate: 0.001
+
+  # Offline RL Trainer parameters
+  target_update_freq: 10
+  target_update_tau: 0.05
+  n_target_q_functions: 5
+  beta: 1.0
+  # load checkpoint
+  continue_training: false

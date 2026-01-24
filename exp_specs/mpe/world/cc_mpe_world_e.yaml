@@ -1,0 +1,139 @@
+meta_data:
+  exp_name: "cc_mpe_world"
+  script_path: "run_scripts/train_cc.py"
+  num_workers: 1
+
+variables:
+constants:
+  vae_weight: 0.05
+  bc_weight: 2        # 恢复原始行为克隆权重
+  joint_bc_weight: 0  # 联合BC损失权重 (bc_weight * joint_bc_weight)
+  q_weight: 2.0         # 恢复原始Q学习权重
+  individual_q_weight: 1  # 个体Q学习损失权重
+  policy_weight: 1.0    # 恢复原始策略优化权重
+  diversity_weight: 1.5
+  q_lr: 0.005         # 降低Q学习率以提高稳定性
+  q_pattern_lr: 0.001  # 恢复原始模式Q学习率
+  q_pretrain_steps: 2000  # 保持预训练步数
+  learning_rate: 0.0005  # 恢复原始主学习率
+  critic_update_freq: 100  # 每100步更新一次Critic
+  
+  # Q函数正则化参数
+  q_weight_decay: 1e-4  # L2正则化系数
+  q_dropout: 0.1        # Dropout概率
+
+  # ===== CFCQL 参数 =====
+  use_cfcql: True           # 启用 CFCQL
+  cfcql_alpha: 4.0          # CFCQL 保守项权重 (可调范围: 1.0-10.0)
+  num_cfcql_samples: 20     # OOD 动作采样数量 (可调范围: 5-20)
+  cfcql_lse_temp: 1.0       # LogSumExp 温度参数
+  use_counterfactual: True  # 使用反事实采样 (推荐对多智能体协作任务使用)
+  # ======================
+
+  # VAE 预训练参数
+  vae_pretrain_steps: 2000
+  vae_learning_rate: 0.001
+  vae_beta: 1.0  # KL divergence weight
+
+  n_steps_per_epoch: 1000
+  n_train_steps: 100000
+  batch_size: 512      # 恢复原始批次大小
+  gradient_accumulate_every: 1  # 保持梯度累积
+  ema_decay: 0.995      # 恢复原始EMA衰减
+  update_ema_every: 1
+
+  # misc
+  seed: 42
+  job_name: "{dataset}/12062432cfcql-hh_{history_horizon}-diff_{use_ddim_sample}_{n_diffusion_steps}_{n_ddim_steps}_{hidden_dim}_{backbone_hidden_dim}_-{seed}"
+  horizon: 1           # 恢复原始horizon
+  returns_scale: 100   # 恢复原始returns_scale
+  env_type: "mpe"
+  n_agents: 3
+  use_action: True
+  discrete_action: False
+  decentralized_execution: True
+  use_zero_padding: True
+  pred_future_padding: True
+
+  # model - use DiffusionBackbone for testing
+  model: "models.DiffusionBackbone"
+  diffusion: "models.CCDiffusion"
+  history_horizon: 2     # 恢复原始history_horizon
+  n_diffusion_steps: 200  # 保持扩散步数
+  use_ddim_sample: True
+  n_ddim_steps: 20       # 恢复原始DDIM步数
+
+  returns_condition: True  # Enable returns conditioning for quality-aware generation
+  predict_epsilon: True
+  hidden_dim: 64          # 保持隐藏维度
+  condition_dropout: 0.25  # 恢复原始condition_dropout
+  condition_guidance_w: 1.2  # 保持条件引导权重
+  clip_denoised: True
+  renderer: "utils.MPERenderer"
+
+  trajectory_latent_dim: 64   # 保持轨迹潜在维度
+  pattern_latent_dim: 64      # 保持模式潜在维度
+  action_latent_dim: 16       # 恢复原始action_latent_dim
+  pattern_num_layers: 3       # 恢复原始pattern_num_layers
+  pattern_dropout: 0.1        # 恢复原始pattern_dropout
+  
+  # 协调模块参数 (新增)
+  coordination_dim: 64        # 协调特征维度，0表示不使用协调模块
+  coord_weight: 0.1           # 协调损失权重
+  coord_pretrain_steps: 3000  # 协调模块预训练步数
+  coord_n_heads: 4            # Cross-Attention头数
+  coord_dropout: 0.1          # 协调模块dropout
+  
+  # DiffusionBackbone specific parameters
+  backbone_layers: 2          # 恢复原始backbone_layers
+  backbone_hidden_dim: 128    # 保持主干隐藏维度
+  
+  # TrajectoryEncoder sequence model parameters
+  trajectory_sequence_model: "transformer"  # Options: "transformer", "lstm", "gru"
+  trajectory_num_layers: 2    # 恢复原始trajectory_num_layers
+  trajectory_num_heads: 2     # 恢复原始trajectory_num_heads
+  trajectory_dropout: 0.2    # 恢复原始trajectory_dropout
+  
+  use_behavior_cloning: true
+  use_pattern_q_for_policy: true  # Use pattern_q for policy optimization
+
+  # dataset
+  loader: "datasets.VAESequenceDataset"
+  normalizer: "CDFNormalizer"
+  dataset: "simple_world-expert"
+  max_n_episodes: 200000
+  preprocess_fns: []
+  use_padding: True
+  discount: 0.99
+  max_path_length: 25
+  termination_penalty: 0.0
+  include_returns: true
+  include_env_ts: true
+  high_quality_percentile: 25
+  # training
+  log_freq: 500          # 恢复原始日志频率
+  save_freq: 1000        # 恢复原始保存频率
+  sample_freq: 0 
+  n_saves: 5
+  save_parallel: False
+  n_reference: 3
+  save_checkpoints: True 
+
+  # eval - using VAE evaluator
+  evaluator: "utils.VAEDiffusionEvaluator"  # CHANGED: Use VAE-specific evaluator
+  num_eval: 30
+  num_envs: 10
+  eval_freq: 1000
+  test_ret: 100.0  # Use high return label for generation guidance (normalized to 1.0)
+  vae_learning_rate: 0.001
+
+  # Offline RL Trainer parameters
+  target_update_freq: 10     # 保持目标网络更新频率
+  target_update_tau: 0.05    # 恢复原始目标网络更新率
+  n_target_q_functions: 5    # 恢复原始Q函数数量
+  beta: 0.5                  # 恢复原始保守性参数
+  use_lcb: True            # LCB消融实验：False=关闭LCB（使用Q均值），True=使用LCB（默认，更保守）
+  # load checkpoint
+  continue_training: false
+
+
