@@ -120,11 +120,7 @@ DiMAC/
 └── tests/
 ```
 
-## License
 
-For academic research only. Commercial use prohibited.
-
----
 
 **Full implementation will be released upon paper acceptance.**
 
