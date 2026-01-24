@@ -1,4 +1,4 @@
-# DiMAC: Diffusion-Based Multi-Agent Reinforcement Learning via \\ Coordinated Denoising Processes
+# DiMAC: Diffusion-Based Multi-Agent Reinforcement Learning via Coordinated Denoising Processes
 
 This repository contains the **action generation version** of DiMAC, a diffusion-based approach for multi-agent coordination in offline reinforcement learning settings.
 
