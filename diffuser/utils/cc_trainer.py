@@ -24,6 +24,10 @@ class CCRLTrainer(Trainer):
         # 提取Q函数相关的参数，避免传递给父类
         q_weight_decay = float(kwargs.pop('q_weight_decay', 1e-4))  # 确保是浮点数
         q_dropout = float(kwargs.pop('q_dropout', 0.1))  # 确保是浮点数
+        pattern_q_warmup_steps = kwargs.pop('pattern_q_warmup_steps', None)
+        pattern_q_warmup_repeat = kwargs.pop('pattern_q_warmup_repeat', True)
+        process_policy_decay_start = int(kwargs.pop('process_policy_decay_start', -1))
+        process_policy_decay_factor = float(kwargs.pop('process_policy_decay_factor', 1.0))
         
         # 提取learning_rate参数（可能以不同名称传入）
         learning_rate = kwargs.get('learning_rate', kwargs.get('train_lr', 2e-5))
@@ -122,6 +126,22 @@ class CCRLTrainer(Trainer):
         # csx改：初始化训练和验证损失记录
         self.train_losses = []
         self.val_losses = []
+        self.pattern_q_warmup_steps = pattern_q_warmup_steps
+        self.pattern_q_warmup_repeat = pattern_q_warmup_repeat
+        self._pattern_q_warmup_done = False
+        self.base_policy_weight = float(getattr(self.model, 'policy_weight', 1.0))
+        self.process_policy_decay_start = process_policy_decay_start
+        self.process_policy_decay_factor = process_policy_decay_factor
+
+    def _set_effective_policy_weight(self, step: int) -> float:
+        effective_policy_weight = self.base_policy_weight
+        if (
+            self.process_policy_decay_start >= 0
+            and step >= self.process_policy_decay_start
+        ):
+            effective_policy_weight = self.base_policy_weight * self.process_policy_decay_factor
+        self.model.policy_weight = effective_policy_weight
+        return effective_policy_weight
 
     def pretrain_coordination(self, n_train_steps):
         """预训练协调模块 + 扩散模型（带协调条件）- 只用高质量数据
@@ -368,7 +388,15 @@ class CCRLTrainer(Trainer):
         logger.print("=" * 60)
 
     def pretrain_trajectory_encoder(self, n_train_steps):
-        """Pretrain VAE trajectory encoder"""
+        """Legacy entry point kept for compatibility with old scripts."""
+        if not hasattr(self.model, "trajectory_encoder"):
+            logger.print("No trajectory encoder found; skipping encoder pretraining.")
+            return
+        if not hasattr(self.model.trajectory_encoder, "vae_loss"):
+            logger.print(
+                "Trajectory encoder is deterministic; skipping VAE-style pretraining."
+            )
+            return
         # 确保模型在训练模式
         self.model.train()
         
@@ -432,34 +460,37 @@ class CCRLTrainer(Trainer):
             # Initialize for this training step
             step_losses = []  # Store loss for each gradient accumulation step
             step_infos = {}   # Store all metrics for this step
+            accumulated_q_loss = None
+            effective_policy_weight = self._set_effective_policy_weight(self.step)
             
             # # Q-function warm-up for the first step (原有代码保留)(现在纯行为克隆，这段先不要，浪费时间)
-            if step_idx == 0 and self.q_optimizer is not None:
-                # Perform Q-function warm-up iterations
-                q_warmup_steps = n_train_steps // 2
-                for warmup_i in range(q_warmup_steps):
-                    # csx改：获取训练数据（修改原有数据加载方式，next(迭代器)而不是next(dataloader)）
-                    # warmup_batch = next(self.dataloader)
-                    # warmup_batch = self.batch_to_device(warmup_batch)
-                    try:
-                        warmup_batch = next(self.train_loader_iter)
-                    except StopIteration:
-                        self.train_loader_iter = iter(self.train_dataloader)
-                        warmup_batch = next(self.train_loader_iter)
-                    warmup_batch = self.batch_to_device(warmup_batch)
-                    
-                    # Restore pattern Q-function training
-                    pattern_q_loss, _ = self.model.compute_pattern_q_loss(**warmup_batch)
+            should_run_pattern_q_warmup = (
+                step_idx == 0
+                and self.q_optimizer is not None
+                and (self.pattern_q_warmup_repeat or not self._pattern_q_warmup_done)
+            )
+            if should_run_pattern_q_warmup:
+                q_warmup_steps = self.pattern_q_warmup_steps
+                if q_warmup_steps is None:
+                    q_warmup_steps = n_train_steps // 2
+                q_warmup_steps = int(q_warmup_steps)
+                if q_warmup_steps > 0:
+                    for warmup_i in range(q_warmup_steps):
+                        try:
+                            warmup_batch = next(self.train_loader_iter)
+                        except StopIteration:
+                            self.train_loader_iter = iter(self.train_dataloader)
+                            warmup_batch = next(self.train_loader_iter)
+                        warmup_batch = self.batch_to_device(warmup_batch)
+                        pattern_q_loss, _ = self.model.compute_pattern_q_loss(**warmup_batch)
+                        self.pattern_q_optimizer.zero_grad()
+                        pattern_q_loss.backward()
+                        self.pattern_q_optimizer.step()
+                        if warmup_i % 100 == 0:
+                            logger.print(f"Pattern Q warm-up step {warmup_i}/{q_warmup_steps}")
+                    logger.print(f"Pattern Q-function warm-up completed after {q_warmup_steps} steps")
                     self.pattern_q_optimizer.zero_grad()
-                    pattern_q_loss.backward()
-                    self.pattern_q_optimizer.step()
-                    
-                    if warmup_i % 100 == 0:
-                        logger.print(f"Pattern Q warm-up step {warmup_i}/{q_warmup_steps}")
-                
-                logger.print(f"Pattern Q-function warm-up completed after {q_warmup_steps} steps")
-                self.pattern_q_optimizer.zero_grad()
-
+                self._pattern_q_warmup_done = True
             scale_loss_sum = 0    
             for i in range(self.gradient_accumulate_every):
                 # csx改：获取训练数据（修改原有数据加载方式，next(迭代器)而不是next(dataloader)）
@@ -534,21 +565,24 @@ class CCRLTrainer(Trainer):
                         step_infos[key].append(avg_val)
 
             # Backward for main losses (diffusion + BC + policy)
+            self.optimizer.zero_grad()
             scale_loss_sum.backward()
-            
+
+            # Backward for pattern_q_loss before any optimizer step to avoid
+            # version mismatch errors on shared modules such as pattern encoders.
+            if accumulated_q_loss is not None and accumulated_q_loss.requires_grad:
+                self.pattern_q_optimizer.zero_grad()
+                accumulated_q_loss.backward()
+
             # Update main model parameters (policy network only)
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
             self.optimizer.step()
             self.optimizer.zero_grad()
-            
-            # Separate backward for pattern_q_loss to avoid contamination
-            if 'accumulated_q_loss' in locals() and accumulated_q_loss is not None:
-                # Only backward if the loss requires grad (i.e., not a constant tensor)
-                if accumulated_q_loss.requires_grad:
-                    self.pattern_q_optimizer.zero_grad()
-                    accumulated_q_loss.backward()
-                    self.pattern_q_optimizer.step()
-                    self.pattern_q_optimizer.zero_grad()
+
+            # Step pattern Q optimizer after gradients are accumulated.
+            if accumulated_q_loss is not None and accumulated_q_loss.requires_grad:
+                self.pattern_q_optimizer.step()
+                self.pattern_q_optimizer.zero_grad()
             
             # Calculate final metrics for this step
             step_loss = np.mean(step_losses)  # Average loss across gradient accumulation steps
@@ -560,6 +594,7 @@ class CCRLTrainer(Trainer):
             
             # Add total loss to final infos
             final_infos['total_loss'] = step_loss
+            final_infos['effective_policy_weight'] = effective_policy_weight
             
             # Collect epoch data
             epoch_losses.append(step_loss)

@@ -483,8 +483,8 @@ class BCSequenceDataset(SequenceDataset):
 
 class VAESequenceDataset(SequenceDataset):
     """
-    Dataset for VAE-based diffusion RL
-    Separates actions and observations for VAE encoding/decoding
+    Legacy dataset name kept for backward compatibility.
+    Provides the history/current/next fields needed by the diffusion RL pipeline.
     """
     
     def __init__(self, *args, **kwargs):
@@ -516,7 +516,7 @@ class VAESequenceDataset(SequenceDataset):
         else:
             actions = np.zeros((observations.shape[0], observations.shape[1], 0))
 
-        # For VAE-based approach, we keep actions and observations separate
+        # Keep actions and observations separate for process-conditioned training
         # Full trajectory for loss computation (actions + observations)
         if self.use_action:
             full_trajectory = np.concatenate([actions, observations], axis=-1)
@@ -630,3 +630,9 @@ class VAESequenceDataset(SequenceDataset):
     def __len__(self):
         # Only support "all" mode - return length of indices
         return len(self.indices)
+
+
+class ProcessSequenceDataset(VAESequenceDataset):
+    """Dataset for process-conditioned diffusion RL."""
+
+    pass

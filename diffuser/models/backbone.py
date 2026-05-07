@@ -581,19 +581,10 @@ class TrajectoryEncoder(nn.Module):
             pe[0, :, 1::2] = torch.cos(position * div_term)
             self.register_buffer('pos_encoding', pe)
         
-    def forward(self, trajectory, agent_idx=None):
-        """
-        Encode historical trajectory sequence to compressed representation
-        trajectory: [batch, history_horizon, n_agents, obs_dim + action_dim] (centralized)
-                   or [batch, history_horizon, obs_dim + action_dim] (decentralized)
-        agent_idx: Index of agent for decentralized mode
-        """
-        batch_size = trajectory.shape[0]
-        sequence_input = trajectory[:, :, agent_idx, :]
-        
-        # Ensure input is float32 to match model weights
+    def _encode_sequence_input(self, sequence_input):
+        """Encode a single agent's history sequence."""
         sequence_input = sequence_input.float()
-        
+
         # Input projection: [batch, seq_len, hidden_dim]
         x = self.input_proj(sequence_input)
         if self.sequence_model == "transformer":
@@ -618,6 +609,33 @@ class TrajectoryEncoder(nn.Module):
         latent = self.output_proj(pooled)  # [batch, latent_dim]
         
         return latent
+
+    def forward(self, trajectory, agent_idx=None):
+        """
+        Encode historical trajectory sequence to compressed representation.
+        trajectory:
+            [batch, history_horizon, n_agents, obs_dim + action_dim] or
+            [batch, history_horizon, obs_dim + action_dim]
+        """
+        if trajectory.dim() == 3:
+            return self._encode_sequence_input(trajectory)
+
+        if agent_idx is not None:
+            return self._encode_sequence_input(trajectory[:, :, agent_idx, :])
+
+        agent_latents = []
+        for idx in range(trajectory.shape[2]):
+            agent_latents.append(self._encode_sequence_input(trajectory[:, :, idx, :]))
+        return torch.stack(agent_latents, dim=1)
+
+    def get_embeddings(self, obs, actions):
+        """
+        Match the interface expected by the diffusion model:
+            obs: [batch, history_horizon, n_agents, observation_dim]
+            actions: [batch, history_horizon, n_agents, action_dim]
+        """
+        trajectory = torch.cat([obs, actions], dim=-1)
+        return self.forward(trajectory)
 
 
 class DiffusionBackbone(nn.Module):

@@ -12,9 +12,9 @@ import diffuser.utils as utils
 import gc
 from diffuser import *
 
-class VAEDiffusionEvaluator:
+class ProcessDiffusionEvaluator:
     """
-    Simple evaluator for VAE+Diffusion RL models that runs in the main process
+    Simple evaluator for process-conditioned diffusion RL models that runs in the main process
     and doesn't rely on inverse models.
     """
     
@@ -83,6 +83,30 @@ class VAEDiffusionEvaluator:
         self.discrete_action = False
         if Config.env_type == "smac" or Config.env_type == "smacv2":
             self.discrete_action = True
+        self.use_structured_smac_action = bool(getattr(Config, "use_structured_smac_action", False))
+        self.smac_n_non_attack_actions = int(getattr(Config, "smac_n_non_attack_actions", 6))
+        self.use_smac_team_target_controller = bool(
+            getattr(Config, "use_smac_team_target_controller", False)
+        )
+        self.smac_team_target_sticky_bonus = float(
+            getattr(Config, "smac_team_target_sticky_bonus", 1.0)
+        )
+        self.smac_team_target_min_attackers = int(
+            getattr(Config, "smac_team_target_min_attackers", 2)
+        )
+        self.smac_team_target_override_margin = float(
+            getattr(Config, "smac_team_target_override_margin", 0.2)
+        )
+        self.smac_team_target_retreat_health_threshold = float(
+            getattr(Config, "smac_team_target_retreat_health_threshold", 0.2)
+        )
+        self.smac_team_target_retreat_health_gap = float(
+            getattr(Config, "smac_team_target_retreat_health_gap", 0.2)
+        )
+        self.smac_team_target_retreat_margin = float(
+            getattr(Config, "smac_team_target_retreat_margin", 0.1)
+        )
+        self._smac_prev_team_targets = []
         
         # Ensure models are on the correct device
         self.trainer.model = self.trainer.model.to(Config.device)
@@ -91,7 +115,198 @@ class VAEDiffusionEvaluator:
         self.initialized = True
         
         if self.verbose:
-            print(f"VAE Diffusion Evaluator initialized for {Config.env_type}")
+            print(f"Process Diffusion Evaluator initialized for {Config.env_type}")
+
+    def _select_discrete_actions(self, action_scores, legal_actions, deterministic=True):
+        """Select legal discrete actions from per-action scores."""
+        if self.use_structured_smac_action and self.discrete_action and action_scores.shape[-1] > self.smac_n_non_attack_actions:
+            return self._select_structured_smac_actions(
+                action_scores,
+                legal_actions,
+                deterministic=deterministic,
+            )
+
+        legal_mask = legal_actions.astype(bool)
+        masked_scores = np.where(legal_mask, action_scores, -1e9)
+
+        if deterministic:
+            return masked_scores.argmax(axis=-1).astype(np.int64)
+
+        shifted_scores = masked_scores - np.max(masked_scores, axis=-1, keepdims=True)
+        probs = np.exp(shifted_scores) * legal_mask
+        probs_sum = probs.sum(axis=-1, keepdims=True)
+        probs_sum = np.where(probs_sum > 0, probs_sum, 1.0)
+        probs = probs / probs_sum
+        return np.array(
+            [np.random.choice(probs.shape[-1], p=prob) for prob in probs],
+            dtype=np.int64,
+        )
+
+    def _select_structured_smac_actions(
+        self,
+        action_scores,
+        legal_actions,
+        deterministic=True,
+        obs=None,
+        env_idx=None,
+    ):
+        n_non_attack = min(self.smac_n_non_attack_actions, action_scores.shape[-1])
+        target_scores = action_scores[:, n_non_attack:]
+        legal_mask = legal_actions.astype(bool)
+        legal_target_mask = legal_mask[:, n_non_attack:]
+
+        if target_scores.shape[-1] == 0:
+            masked_scores = np.where(legal_mask, action_scores, -1e9)
+            return masked_scores.argmax(axis=-1).astype(np.int64)
+
+        masked_target_scores = np.where(legal_target_mask, target_scores, -1e9)
+        fallback_mask = ~legal_target_mask.any(axis=-1, keepdims=True)
+        effective_target_mask = np.where(fallback_mask, np.ones_like(legal_target_mask, dtype=bool), legal_target_mask)
+        masked_target_scores = np.where(fallback_mask, target_scores, masked_target_scores)
+
+        attack_mode_score = np.logaddexp.reduce(masked_target_scores, axis=-1, keepdims=True)
+        mode_scores = np.concatenate([action_scores[:, :n_non_attack], attack_mode_score], axis=-1)
+
+        legal_mode_mask = np.concatenate(
+            [legal_mask[:, :n_non_attack], legal_target_mask.any(axis=-1, keepdims=True)],
+            axis=-1,
+        )
+        masked_mode_scores = np.where(legal_mode_mask, mode_scores, -1e9)
+        fallback_mode = ~legal_mode_mask.any(axis=-1, keepdims=True)
+        effective_mode_mask = np.where(fallback_mode, np.ones_like(legal_mode_mask, dtype=bool), legal_mode_mask)
+        masked_mode_scores = np.where(fallback_mode, mode_scores, masked_mode_scores)
+
+        if deterministic:
+            mode_indices = masked_mode_scores.argmax(axis=-1).astype(np.int64)
+            target_indices = masked_target_scores.argmax(axis=-1).astype(np.int64) + n_non_attack
+        else:
+            shifted_mode = masked_mode_scores - np.max(masked_mode_scores, axis=-1, keepdims=True)
+            mode_probs = np.exp(shifted_mode) * effective_mode_mask
+            mode_probs_sum = np.where(mode_probs.sum(axis=-1, keepdims=True) > 0, mode_probs.sum(axis=-1, keepdims=True), 1.0)
+            mode_probs = mode_probs / mode_probs_sum
+            mode_indices = np.array(
+                [np.random.choice(mode_probs.shape[-1], p=prob) for prob in mode_probs],
+                dtype=np.int64,
+            )
+
+            shifted_target = masked_target_scores - np.max(masked_target_scores, axis=-1, keepdims=True)
+            target_probs = np.exp(shifted_target) * effective_target_mask
+            target_probs_sum = np.where(target_probs.sum(axis=-1, keepdims=True) > 0, target_probs.sum(axis=-1, keepdims=True), 1.0)
+            target_probs = target_probs / target_probs_sum
+            target_indices = np.array(
+                [np.random.choice(target_probs.shape[-1], p=prob) for prob in target_probs],
+                dtype=np.int64,
+            ) + n_non_attack
+
+        actions = np.where(mode_indices == n_non_attack, target_indices, mode_indices).astype(np.int64)
+        if deterministic:
+            actions = self._apply_smac_team_target_controller(
+                action_scores,
+                legal_actions,
+                actions,
+                obs=obs,
+                env_idx=env_idx,
+            )
+        return actions
+
+    def _apply_smac_team_target_controller(
+        self,
+        action_scores,
+        legal_actions,
+        actions,
+        obs=None,
+        env_idx=None,
+    ):
+        if (
+            not self.use_smac_team_target_controller
+            or obs is None
+            or env_idx is None
+            or action_scores.shape[-1] <= self.smac_n_non_attack_actions
+        ):
+            return actions
+
+        n_non_attack = min(self.smac_n_non_attack_actions, action_scores.shape[-1])
+        legal_mask = legal_actions.astype(bool)
+        legal_target_mask = legal_mask[:, n_non_attack:]
+        if legal_target_mask.shape[-1] == 0:
+            return actions
+
+        own_health = obs[:, -1]
+        alive_mask = own_health > 1e-8
+        attack_capable = alive_mask & legal_target_mask.any(axis=-1)
+        if attack_capable.sum() < self.smac_team_target_min_attackers:
+            if 0 <= env_idx < len(self._smac_prev_team_targets):
+                self._smac_prev_team_targets[env_idx] = None
+            return actions
+
+        masked_target_scores = np.where(legal_target_mask, action_scores[:, n_non_attack:], -1e9)
+        masked_mode_scores = np.where(legal_mask[:, :n_non_attack], action_scores[:, :n_non_attack], -1e9)
+        move_scores = masked_mode_scores[:, 2:n_non_attack]
+        best_move_scores = (
+            np.max(move_scores, axis=-1)
+            if move_scores.shape[-1] > 0
+            else np.full(action_scores.shape[0], -1e9)
+        )
+        attack_mode_scores = np.logaddexp.reduce(masked_target_scores, axis=-1)
+
+        retreat_agent = None
+        attack_candidates = np.where(attack_capable)[0]
+        if attack_candidates.size > 0:
+            lowest_idx = attack_candidates[np.argmin(own_health[attack_candidates])]
+            max_health = own_health[alive_mask].max() if alive_mask.any() else 0.0
+            lowest_health = own_health[lowest_idx]
+            if (
+                lowest_health <= self.smac_team_target_retreat_health_threshold
+                and (max_health - lowest_health) >= self.smac_team_target_retreat_health_gap
+                and best_move_scores[lowest_idx] >= attack_mode_scores[lowest_idx] - self.smac_team_target_retreat_margin
+            ):
+                retreat_agent = int(lowest_idx)
+
+        target_contributors = attack_capable.copy()
+        if retreat_agent is not None:
+            target_contributors[retreat_agent] = False
+        if target_contributors.sum() < self.smac_team_target_min_attackers:
+            target_contributors = attack_capable
+
+        aggregated_target_scores = masked_target_scores[target_contributors].sum(axis=0)
+        prev_target = None
+        if 0 <= env_idx < len(self._smac_prev_team_targets):
+            prev_target = self._smac_prev_team_targets[env_idx]
+        if (
+            prev_target is not None
+            and 0 <= prev_target < aggregated_target_scores.shape[0]
+            and legal_target_mask[target_contributors, prev_target].sum() >= self.smac_team_target_min_attackers
+        ):
+            aggregated_target_scores[prev_target] += self.smac_team_target_sticky_bonus
+
+        team_target = int(np.argmax(aggregated_target_scores))
+        if legal_target_mask[target_contributors, team_target].sum() < self.smac_team_target_min_attackers:
+            if 0 <= env_idx < len(self._smac_prev_team_targets):
+                self._smac_prev_team_targets[env_idx] = None
+            return actions
+
+        controlled_actions = actions.copy()
+        for agent_idx in range(action_scores.shape[0]):
+            if not alive_mask[agent_idx]:
+                continue
+            if retreat_agent is not None and agent_idx == retreat_agent:
+                if move_scores.shape[-1] > 0 and np.isfinite(best_move_scores[agent_idx]):
+                    controlled_actions[agent_idx] = 2 + int(np.argmax(move_scores[agent_idx]))
+                continue
+            if not legal_target_mask[agent_idx, team_target]:
+                continue
+
+            best_non_attack_score = np.max(masked_mode_scores[agent_idx])
+            team_target_score = masked_target_scores[agent_idx, team_target]
+            if (
+                actions[agent_idx] >= n_non_attack
+                or team_target_score >= best_non_attack_score - self.smac_team_target_override_margin
+            ):
+                controlled_actions[agent_idx] = n_non_attack + team_target
+
+        if 0 <= env_idx < len(self._smac_prev_team_targets):
+            self._smac_prev_team_targets[env_idx] = team_target
+        return controlled_actions
         
     def evaluate(self, load_step):
         """Evaluate the model at given step with parallel environments"""
@@ -185,7 +400,7 @@ class VAEDiffusionEvaluator:
             
         # Save results
         os.makedirs(os.path.join(self.log_dir, "results"), exist_ok=True)
-        save_file_path = f"results/step_{load_step}-ep_{num_eval}-vae.json"
+        save_file_path = f"results/step_{load_step}-ep_{num_eval}-process.json"
         
         import json
         with open(os.path.join(self.log_dir, save_file_path), 'w') as f:
@@ -195,7 +410,6 @@ class VAEDiffusionEvaluator:
             }, f, indent=2)
             
         return metrics_dict
-    
     def _episodic_eval_parallel(self, num_episodes: int):
         """Evaluate multiple episodes in parallel"""
         Config = self.Config
@@ -207,6 +421,7 @@ class VAEDiffusionEvaluator:
         episode_rewards = [np.zeros(Config.n_agents) for _ in range(num_episodes)]
         if Config.env_type == "smac" or Config.env_type == "smacv2":
             episode_wins = np.zeros(num_episodes)
+        self._smac_prev_team_targets = [None for _ in range(num_episodes)]
         
         # Reset all environments in parallel
         obs_list = [env.reset()[None] for env in self.env_list[:num_episodes]]
@@ -327,16 +542,20 @@ class VAEDiffusionEvaluator:
                 # Handle discrete vs continuous actions
                 if self.discrete_action:
                     legal_actions = self.env_list[env_idx].get_legal_actions()  # [n_agents, action_dim]
-                    actions_masked = actions.copy()
-                    actions_masked[np.where(legal_actions.astype(int) == 0)] = -np.inf
-                    
-                    # Apply softmax to get probabilities and sample
-                    actions_prob = np.exp(actions_masked - np.max(actions_masked, axis=-1, keepdims=True))
-                    actions_prob = actions_prob / np.sum(actions_prob, axis=-1, keepdims=True)
-                    
-                    # Sample actions based on probabilities
-                    actions = np.array([np.random.choice(actions_prob.shape[-1], p=prob) 
-                                      for prob in actions_prob])  # [n_agents]
+                    if self.use_structured_smac_action and actions.shape[-1] > self.smac_n_non_attack_actions:
+                        actions = self._select_structured_smac_actions(
+                            actions,
+                            legal_actions,
+                            deterministic=True,
+                            obs=obs[env_idx],
+                            env_idx=env_idx,
+                        )
+                    else:
+                        actions = self._select_discrete_actions(
+                            actions,
+                            legal_actions,
+                            deterministic=True,
+                        )
                 else:
                     actions = self.normalizer.unnormalize(actions, "actions")
                 
@@ -388,5 +607,4 @@ class VAEDiffusionEvaluator:
             return episode_rewards 
 
 
-
-
+VAEDiffusionEvaluator = ProcessDiffusionEvaluator

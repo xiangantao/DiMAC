@@ -18,5 +18,5 @@ from .smac_rendering import SMACRenderer
 from .training import *
 from .timer import Timer
 from .cloud import sync_logs
-from .vae_evaluator import VAEDiffusionEvaluator
+from .vae_evaluator import ProcessDiffusionEvaluator, VAEDiffusionEvaluator
 from .cc_trainer import CCRLTrainer

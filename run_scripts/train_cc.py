@@ -30,9 +30,8 @@ def main(Config, RUN):
     Config.use_inv_dyn = getattr(Config, "use_inv_dyn", True)
     Config.pred_future_padding = getattr(Config, "pred_future_padding", False)
     
-    # VAE+Diffusion RL specific configs
+    # Process-conditioned diffusion RL specific configs
     Config.trajectory_latent_dim = getattr(Config, "trajectory_latent_dim", 128)
-    Config.vae_weight = getattr(Config, "vae_weight", 1.0)
     Config.rl_learning_rate = getattr(Config, "rl_learning_rate", 3e-4)
     Config.reward_scale = getattr(Config, "reward_scale", 1.0)
     Config.policy_gradient_weight = getattr(Config, "policy_gradient_weight", 1.0)
@@ -59,9 +58,9 @@ def main(Config, RUN):
     # ---------------------------------- dataset ----------------------------------#
     # -----------------------------------------------------------------------------#
     
-    # Use VAE-specific dataset
+    # Dataset with history/current/next fields for process-conditioned training
     dataset_config = utils.Config(
-        "datasets.VAESequenceDataset",  # Use VAE dataset
+        "datasets.ProcessSequenceDataset",
         savepath="dataset_config.pkl",
         env_type=Config.env_type,
         env=Config.dataset,
@@ -147,7 +146,6 @@ def main(Config, RUN):
         n_timesteps=Config.n_diffusion_steps,
         clip_denoised=Config.clip_denoised,
         predict_epsilon=Config.predict_epsilon,
-        vae_weight=Config.vae_weight,
         discount=Config.discount,
         returns_condition=Config.returns_condition,
         condition_guidance_w=Config.condition_guidance_w,
@@ -156,7 +154,9 @@ def main(Config, RUN):
         use_conservative_loss=getattr(Config, 'use_conservative_loss', True),
         use_behavior_cloning=getattr(Config, 'use_behavior_cloning', True),
         bc_weight=getattr(Config, 'bc_weight', 1.0),
+        joint_bc_weight=getattr(Config, 'joint_bc_weight', 0.5),
         q_weight=getattr(Config, 'q_weight', 1.0),  # Weight for Q-learning loss
+        individual_q_weight=getattr(Config, 'individual_q_weight', 0.3),
         policy_weight=getattr(Config, 'policy_weight', 0.1),  # Weight for policy optimization loss
         diversity_weight=getattr(Config, 'diversity_weight', 0.1),  # Weight for diversity loss
         backbone_layers=getattr(Config, 'backbone_layers', 4),
@@ -165,17 +165,66 @@ def main(Config, RUN):
         data_encoder=data_encoder,
         decentralized=getattr(Config, 'decentralized_execution', False),
         discrete_action=getattr(Config, 'discrete_action', False),  # Add discrete_action parameter
+        use_ddim_sample=getattr(Config, 'use_ddim_sample', True),
         n_ddim_steps=getattr(Config, 'n_ddim_steps', 15),
         action_latent_dim=getattr(Config, 'action_latent_dim', 16),
         q_dropout=getattr(Config, 'q_dropout', 0.1),  # Add Q-function dropout parameter
         use_pattern_q_for_policy=getattr(Config, 'use_pattern_q_for_policy', False),  # Pass use_pattern_q_for_policy parameter
+        use_cfcql=getattr(Config, 'use_cfcql', True),
+        cfcql_alpha=getattr(Config, 'cfcql_alpha', 5.0),
+        num_cfcql_samples=getattr(Config, 'num_cfcql_samples', 10),
+        cfcql_lse_temp=getattr(Config, 'cfcql_lse_temp', 1.0),
+        use_counterfactual=getattr(Config, 'use_counterfactual', True),
+        target_update_freq=getattr(Config, 'target_update_freq', 10),
+        target_update_tau=getattr(Config, 'target_update_tau', 0.5),
+        n_target_q_functions=getattr(Config, 'n_target_q_functions', 2),
+        beta=getattr(Config, 'beta', 0.1),
+        use_lcb=getattr(Config, 'use_lcb', True),
+        trajectory_sequence_model=getattr(Config, 'trajectory_sequence_model', 'transformer'),
+        trajectory_num_layers=getattr(Config, 'trajectory_num_layers', 2),
+        trajectory_num_heads=getattr(Config, 'trajectory_num_heads', 2),
+        trajectory_dropout=getattr(Config, 'trajectory_dropout', 0.1),
+        pattern_num_layers=getattr(Config, 'pattern_num_layers', 2),
+        pattern_dropout=getattr(Config, 'pattern_dropout', 0.1),
         # Q_pattern robustness (critic/pattern_q only): optional diffusion-chain span masking
         qpattern_chain_mask_prob=getattr(Config, "qpattern_chain_mask_prob", 0.0),
         qpattern_chain_mask_min_len=getattr(Config, "qpattern_chain_mask_min_len", 0),
         qpattern_chain_mask_max_len=getattr(Config, "qpattern_chain_mask_max_len", 0),
         qpattern_chain_mask_keep_ends=getattr(Config, "qpattern_chain_mask_keep_ends", True),
         qpattern_chain_mask_fill=getattr(Config, "qpattern_chain_mask_fill", "noise"),
-        # 新增：协调模块参数
+        # Process critic / uncertainty / coalition credit
+        use_process_dpc=getattr(Config, "use_process_dpc", True),
+        dpc_num_prefixes=getattr(Config, "dpc_num_prefixes", 4),
+        dpc_min_prefix_ratio=getattr(Config, "dpc_min_prefix_ratio", 0.2),
+        dpc_terminal_weight=getattr(Config, "dpc_terminal_weight", 1.0),
+        dpc_td_weight=getattr(Config, "dpc_td_weight", 0.5),
+        dpc_rsm_weight=getattr(Config, "dpc_rsm_weight", 0.25),
+        dpc_prefix_anchor_weight=getattr(Config, "dpc_prefix_anchor_weight", 0.0),
+        use_uncertainty_weighting=getattr(Config, "use_uncertainty_weighting", True),
+        uncertainty_mask_samples=getattr(Config, "uncertainty_mask_samples", 4),
+        uncertainty_weight_type=getattr(Config, "uncertainty_weight_type", "inverse_var"),
+        uncertainty_alpha=getattr(Config, "uncertainty_alpha", 1.0),
+        uncertainty_eps=getattr(Config, "uncertainty_eps", 1e-4),
+        use_coalition_credit=getattr(Config, "use_coalition_credit", True),
+        coalition_pair_samples=getattr(Config, "coalition_pair_samples", 2),
+        coalition_pair_weight=getattr(Config, "coalition_pair_weight", 1.0),
+        coalition_mask_fill=getattr(Config, "coalition_mask_fill", "zero"),
+        use_legal_action_masking=getattr(Config, "use_legal_action_masking", False),
+        legal_action_penalty_weight=getattr(Config, "legal_action_penalty_weight", 0.0),
+        legal_mask_dpc_chain=getattr(Config, "legal_mask_dpc_chain", False),
+        use_structured_smac_action=getattr(Config, "use_structured_smac_action", False),
+        smac_n_non_attack_actions=getattr(Config, "smac_n_non_attack_actions", 6),
+        smac_mode_loss_weight=getattr(Config, "smac_mode_loss_weight", 0.0),
+        smac_target_loss_weight=getattr(Config, "smac_target_loss_weight", 0.0),
+        use_shared_smac_target_head=getattr(Config, "use_shared_smac_target_head", False),
+        smac_shared_target_weight=getattr(Config, "smac_shared_target_weight", 0.0),
+        smac_shared_target_blend=getattr(Config, "smac_shared_target_blend", 0.0),
+        smac_retreat_loss_weight=getattr(Config, "smac_retreat_loss_weight", 0.0),
+        smac_focus_loss_weight=getattr(Config, "smac_focus_loss_weight", 0.0),
+        smac_retreat_health_threshold=getattr(Config, "smac_retreat_health_threshold", 1.0),
+        smac_retreat_health_gap=getattr(Config, "smac_retreat_health_gap", 0.0),
+        # Legacy coordination branch
+        use_legacy_coordination=getattr(Config, "use_legacy_coordination", False),
         coordination_dim=getattr(Config, 'coordination_dim', 0),
         coord_weight=getattr(Config, 'coord_weight', 0.1),
         coord_n_heads=getattr(Config, 'coord_n_heads', 4),
@@ -213,6 +262,8 @@ def main(Config, RUN):
         "q_pretrain_steps": Config.q_pretrain_steps,
         "q_weight_decay": getattr(Config, 'q_weight_decay', 1e-4),
         "q_dropout": getattr(Config, 'q_dropout', 0.1),
+        "pattern_q_warmup_steps": getattr(Config, 'pattern_q_warmup_steps', None),
+        "pattern_q_warmup_repeat": getattr(Config, 'pattern_q_warmup_repeat', True),
     }
     
     # Add trainer-specific parameters
@@ -254,8 +305,8 @@ def main(Config, RUN):
     # Offline training only - no environment setup needed
 
     if Config.eval_freq > 0:
-        print("[ INFO ] Using VAE Diffusion Evaluator for VAE+Diffusion RL model")
-        evaluator = utils.VAEDiffusionEvaluator(verbose=True)
+        print("[ INFO ] Using process diffusion evaluator")
+        evaluator = utils.ProcessDiffusionEvaluator(verbose=True)
         evaluator.init(log_dir=logger.prefix)
         trainer.set_evaluator(evaluator)
 
@@ -291,27 +342,16 @@ def main(Config, RUN):
     
     # csx改：如果有预训练好的VAE checkpoint，则直接加载，否则才进行预训练
     # VAE轨迹编码器预训练（如果存在）
-    if hasattr(trainer.model, 'trajectory_encoder') and hasattr(trainer.model.trajectory_encoder, 'vae_loss'):
-        vae_pretrain_steps = getattr(Config, 'vae_pretrain_steps', 1000)
-        if vae_pretrain_steps > 0:
-            # Check if we should load pretrained VAE
-            vae_checkpoint_path = getattr(Config, 'vae_checkpoint_path', None)
-            if vae_checkpoint_path and os.path.exists(vae_checkpoint_path):
-                logger.print(f"Loading pretrained VAE from {vae_checkpoint_path}", color="green")
-                checkpoint = torch.load(vae_checkpoint_path, map_location=Config.device)
-                trainer.model.trajectory_encoder.load_state_dict(checkpoint['state_dict'])
-                # Freeze VAE parameters
-                for param in trainer.model.trajectory_encoder.parameters():
-                    param.requires_grad = False
-                logger.print("VAE parameters loaded and frozen", color="green")
-            else:
-                logger.print("Starting VAE trajectory encoder pretraining...")
-                trainer.pretrain_trajectory_encoder(vae_pretrain_steps)
+    logger.print("Using deterministic trajectory encoding; skipping VAE pretraining.")
     
 
     # 新增：协调模块预训练（在Q函数预训练之前）
     coord_pretrain_steps = getattr(Config, 'coord_pretrain_steps', 0)
-    if coord_pretrain_steps > 0 and getattr(Config, 'coordination_dim', 0) > 0:
+    if (
+        coord_pretrain_steps > 0
+        and getattr(Config, 'coordination_dim', 0) > 0
+        and getattr(Config, 'use_legacy_coordination', False)
+    ):
         logger.print("Starting coordination module pretraining...", color="blue")
         trainer.pretrain_coordination(n_train_steps=coord_pretrain_steps)
     
@@ -375,8 +415,6 @@ if __name__ == "__main__":
                     - yKey: loss
                       xKey: steps
                     - yKey: diffusion_loss
-                      xKey: steps
-                    - yKey: vae_loss
                       xKey: steps
                     - yKey: policy_loss
                       xKey: steps
