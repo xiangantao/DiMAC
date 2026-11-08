@@ -45,7 +45,7 @@ class CCDiffusion(nn.Module):
         individual_q_weight: float = 0.3,  # Weight for individual Q loss
         policy_weight: float = 0.1,  # Weight for policy optimization loss
         diversity_weight: float = 0.1,  # Weight for diversity loss
-        # Model architecture parameters (for backward compatibility)
+        # Model architecture parameters
         backbone_layers: int = 4,
         backbone_hidden_dim: int = 256,
         pattern_latent_dim: int = 64,
@@ -62,9 +62,9 @@ class CCDiffusion(nn.Module):
         num_cfcql_samples: int = 10,
         cfcql_lse_temp: float = 1.0,
         use_counterfactual: bool = True,
-        # Ablation parameter for pattern_q
+        # Use the pattern-Q objective for policy updates
         use_pattern_q_for_policy: bool = True,
-        # Legacy coordination module parameters
+        # Coordination module parameters
         coordination_dim: int = 64,
         coord_weight: float = 0.1,
         **kwargs,
@@ -111,9 +111,18 @@ class CCDiffusion(nn.Module):
         self.cfcql_lse_temp = cfcql_lse_temp
         self.use_counterfactual = use_counterfactual
         
-        # Ablation parameter for pattern_q
+        # Use the pattern-Q objective for policy updates
         self.use_pattern_q_for_policy = use_pattern_q_for_policy
         self.use_process_dpc = bool(kwargs.get("use_process_dpc", True))
+        # Action representation used to build the DPC regression target:
+        # "onehot" uses the argmax one-hot action, "soft" the raw scores.
+        self.dpc_target_mode = str(kwargs.get("dpc_target_mode", "onehot")).lower()
+        # Label smoothing applied to the discrete action fed into Q.
+        self.action_smoothing = float(kwargs.get("action_smoothing", 0.0))
+        # Exponent for weighting prefix losses by ((p+1)/S); 0 means uniform.
+        self.dpc_prefix_weight_power = float(kwargs.get("dpc_prefix_weight_power", 0.0))
+        if self.dpc_target_mode not in ("onehot", "soft"):
+            raise ValueError(f"Unknown dpc_target_mode: {self.dpc_target_mode}")
         self.dpc_num_prefixes = int(kwargs.get("dpc_num_prefixes", 4))
         self.dpc_min_prefix_ratio = float(kwargs.get("dpc_min_prefix_ratio", 0.2))
         self.dpc_terminal_weight = float(kwargs.get("dpc_terminal_weight", 1.0))
@@ -128,7 +137,27 @@ class CCDiffusion(nn.Module):
         self.use_coalition_credit = bool(kwargs.get("use_coalition_credit", True))
         self.coalition_pair_samples = int(kwargs.get("coalition_pair_samples", 2))
         self.coalition_pair_weight = float(kwargs.get("coalition_pair_weight", 1.0))
-        self.coalition_mask_fill = str(kwargs.get("coalition_mask_fill", "zero"))
+        # Coalition construction.
+        #   coalition_expansion = "full": G is the set of agents whose prefixes are
+        #       replaced by the reference prefixes; v(G) = C(tau^[empty]) - C(tau^[G]).
+        #   coalition_expansion = "empty": G is the set of agents that are kept and
+        #       all other agents are replaced.
+        #   coalition_ref_mode = "noise": each step of the reference prefix is sampled
+        #       i.i.d. from N(0, I), resampled every update and shared by all
+        #       coalitions within the same update.
+        #   coalition_ref_mode = "zero": reference prefix is all zeros.
+        #   coalition_ref_mode = "policy_resample": reference prefix is an independent
+        #       denoising chain sampled from the current policy under the same context.
+        # `coalition_mask_fill` is an alias for `coalition_ref_mode`.
+        self.coalition_expansion = str(kwargs.get("coalition_expansion", "full")).lower()
+        if self.coalition_expansion not in ("full", "empty"):
+            raise ValueError(f"Unknown coalition_expansion: {self.coalition_expansion}")
+        self.coalition_ref_mode = str(
+            kwargs.get("coalition_ref_mode", kwargs.get("coalition_mask_fill", "noise"))
+        ).lower()
+        if self.coalition_ref_mode not in ("noise", "zero", "policy_resample"):
+            raise ValueError(f"Unknown coalition_ref_mode: {self.coalition_ref_mode}")
+        self.coalition_mask_fill = self.coalition_ref_mode
         self.use_legal_action_masking = bool(kwargs.get("use_legal_action_masking", False))
         self.legal_action_penalty_weight = float(kwargs.get("legal_action_penalty_weight", 0.0))
         self.legal_mask_dpc_chain = bool(kwargs.get("legal_mask_dpc_chain", False))
@@ -248,7 +277,10 @@ class CCDiffusion(nn.Module):
         
         # Unified Q-function with trajectory encoding (for both pretraining and main training)
         # 统一的Q函数，用于预训练和主训练，都包含轨迹编码
-        self.q_function = [
+        # nn.ModuleList (not a plain list) so that the Q ensemble is registered as a
+        # submodule: it is then included in state_dict()/checkpoints, moved by .to(),
+        # and switched by .train()/.eval().
+        self.q_function = nn.ModuleList([
             nn.Sequential(
                 nn.Linear(q_input_dim, hidden_dim),
                 nn.BatchNorm1d(hidden_dim),
@@ -261,9 +293,9 @@ class CCDiffusion(nn.Module):
                 nn.Linear(hidden_dim, 1),
             )
             for _ in range(self.n_target_q_functions)
-        ]
+        ])
         # Target Q-function for stable training
-        self.target_q_functions = [
+        self.target_q_functions = nn.ModuleList([
             nn.Sequential(
                 nn.Linear(q_input_dim, hidden_dim),
                 nn.BatchNorm1d(hidden_dim),
@@ -276,8 +308,8 @@ class CCDiffusion(nn.Module):
                 nn.Linear(hidden_dim, 1),
             )
             for _ in range(self.n_target_q_functions)
-        ]
-        
+        ])
+
         # Removed simple Q-function - using unified Q-function only
         # Initialize target network
         for i, target_q_function in enumerate(self.target_q_functions):
@@ -848,28 +880,71 @@ class CCDiffusion(nn.Module):
         selected = sorted(set(int(x) for x in selected))
         return selected
 
-    def _build_coalition_diffusion(
+    def _sample_reference_chain(
         self,
         diffusion: torch.Tensor,
-        active_agents: Optional[Tuple[int, ...]] = None,
-        fill_mode: Optional[str] = None,
+        cond: Optional[Dict[str, torch.Tensor]] = None,
+        obs: Optional[torch.Tensor] = None,
+        returns: Optional[torch.Tensor] = None,
+        legal_actions: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if active_agents is None:
-            return diffusion
+        """Reference denoising chains tau^{i,ref}, one per agent, same shape as `diffusion`.
 
-        masked = diffusion.clone()
-        active_set = set(active_agents)
-        inactive = [idx for idx in range(self.n_agents) if idx not in active_set]
-        if not inactive:
-            return masked
+        diffusion: [B, S, N, action_dim]. The returned tensor carries no gradient.
+        It is sampled once per update and sliced per prefix step, so that every
+        coalition evaluated in the same update uses the same reference prefix.
+        """
+        mode = self.coalition_ref_mode
+        with torch.no_grad():
+            if mode == "zero":
+                return torch.zeros_like(diffusion).detach()
+            if mode == "noise":
+                return torch.randn_like(diffusion).detach()
+            # mode == "policy_resample": an independent chain from the current policy
+            # under the same context.
+            if cond is None:
+                raise ValueError("coalition_ref_mode='policy_resample' requires `cond`.")
+            _, _, _, ref_chain = self.conditional_sample(
+                cond,
+                obs=obs,
+                returns=returns,
+                return_diffusion=True,
+                return_chain=True,
+                verbose=False,
+                enable_grad=False,
+                legal_actions=legal_actions,
+            )
+            return ref_chain.detach()
 
-        fill_mode = (fill_mode or self.coalition_mask_fill or "zero").lower()
-        if fill_mode == "zero":
-            fill = torch.zeros_like(masked[:, :, inactive, :])
-        else:
-            fill = torch.randn_like(masked[:, :, inactive, :])
-        masked[:, :, inactive, :] = fill
-        return masked
+    def _build_coalition_diffusion(
+        self,
+        prefix_diffusion: torch.Tensor,
+        replaced_agents: Tuple[int, ...],
+        ref_prefix: torch.Tensor,
+    ) -> torch.Tensor:
+        """Mixed prefix tau^[G].
+
+        Agents in `replaced_agents` (= coalition G) take their prefix from
+        `ref_prefix`; all other agents keep their current prefix.
+        Both tensors are [B, p+1, N, action_dim].
+        """
+        mixed = prefix_diffusion.clone()
+        replaced = sorted(set(int(i) for i in replaced_agents))
+        if not replaced:
+            return mixed
+        mixed[:, :, replaced, :] = ref_prefix[:, :, replaced, :].to(mixed.dtype)
+        return mixed
+
+    def _replaced_set(self, coalition: Tuple[int, ...]) -> Tuple[int, ...]:
+        """Agents whose prefixes are replaced for a given coalition.
+
+        With "full" expansion the coalition itself is replaced; with "empty"
+        expansion the coalition is kept and everyone else is replaced.
+        """
+        if self.coalition_expansion == "full":
+            return tuple(coalition)
+        keep = set(coalition)
+        return tuple(i for i in range(self.n_agents) if i not in keep)
 
     def _estimate_uncertainty_weight(
         self,
@@ -897,14 +972,17 @@ class CCDiffusion(nn.Module):
                     )
                 )
             score_stack = torch.stack(scores, dim=0)
-            variance = score_stack.var(dim=0, unbiased=False)
+            # Empirical variance with the 1/(B-1) factor.
+            variance = score_stack.var(dim=0, unbiased=True)
 
+            # Unnormalized reliability weight.
             if self.uncertainty_weight_type == "exp":
                 weight = torch.exp(-self.uncertainty_alpha * variance)
             else:
                 weight = 1.0 / (variance + self.uncertainty_eps)
 
-            weight = weight / weight.mean().clamp_min(self.uncertainty_eps)
+        # Normalization is done by the caller over all sampled prefixes
+        # of the minibatch, so that weights are comparable across denoising steps.
         return weight.detach(), variance.detach()
 
     def _compute_coalition_objective(
@@ -913,7 +991,23 @@ class CCDiffusion(nn.Module):
         trajectory_flat: torch.Tensor,
         prefix_diffusion: torch.Tensor,
         legal_actions: Optional[torch.Tensor] = None,
+        ref_prefix: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        """Process term J_k.
+
+        With coalition_expansion="full":
+            C(G)      = C_phi(tau^[G])                 tau^[G]: agents in G replaced
+            v(G)      = C(empty) - C(G),  v(empty) = 0
+            Delta_i   = v({i}) - v(empty)            = C(empty) - C({i})
+            Delta_ij  = v({i,j}) - v({i}) - v({j}) + v(empty)
+                      = C({i}) + C({j}) - C({i,j}) - C(empty)
+            J_k       = sum_i Delta_i + lambda_pair * sum_{(i,j) in P_k} Delta_ij
+        where C(empty) is the score of the full current prefix. P_k is a random
+        subset of `coalition_pair_samples` pairs (all pairs if fewer exist).
+
+        With coalition_expansion="empty", "replaced" is swapped for "kept" and
+        the same formulas are applied around the all-replaced prefix.
+        """
         full_value = self._evaluate_pattern_score(
             obs_flat,
             trajectory_flat,
@@ -923,25 +1017,36 @@ class CCDiffusion(nn.Module):
         if not self.use_coalition_credit:
             return full_value, {"dpc_full_value": full_value.mean().item()}
 
-        empty_value = self._evaluate_pattern_score(
-            obs_flat,
-            trajectory_flat,
-            self._build_coalition_diffusion(prefix_diffusion, active_agents=tuple()),
-            legal_actions=legal_actions,
-        )
+        if ref_prefix is None:
+            ref_prefix = self._sample_reference_chain(prefix_diffusion)
+        if ref_prefix.shape != prefix_diffusion.shape:
+            raise ValueError(
+                f"ref_prefix shape {tuple(ref_prefix.shape)} != prefix shape {tuple(prefix_diffusion.shape)}"
+            )
+
+        def score_of(coalition: Tuple[int, ...]) -> torch.Tensor:
+            replaced = self._replaced_set(coalition)
+            if not replaced:
+                return full_value
+            return self._evaluate_pattern_score(
+                obs_flat,
+                trajectory_flat,
+                self._build_coalition_diffusion(prefix_diffusion, replaced, ref_prefix),
+                legal_actions=legal_actions,
+            )
+
+        # Value of the empty coalition: full prefix ("full") or all-replaced ("empty").
+        base_value = score_of(tuple())
+        sign = 1.0 if self.coalition_expansion == "full" else -1.0
 
         singleton_values = {}
         singleton_terms = []
         for agent_idx in range(self.n_agents):
-            coalition = (agent_idx,)
-            value_i = self._evaluate_pattern_score(
-                obs_flat,
-                trajectory_flat,
-                self._build_coalition_diffusion(prefix_diffusion, active_agents=coalition),
-                legal_actions=legal_actions,
-            )
+            value_i = score_of((agent_idx,))
             singleton_values[agent_idx] = value_i
-            singleton_terms.append(value_i - empty_value)
+            # full : Delta_i = C(empty) - C({i})
+            # empty: Delta_i = C({i})   - C(empty)
+            singleton_terms.append(sign * (base_value - value_i))
 
         objective = torch.stack(singleton_terms, dim=0).sum(dim=0)
         pair_metrics = []
@@ -956,13 +1061,10 @@ class CCDiffusion(nn.Module):
 
             pair_terms = []
             for i, j in sampled_pairs:
-                value_ij = self._evaluate_pattern_score(
-                    obs_flat,
-                    trajectory_flat,
-                    self._build_coalition_diffusion(prefix_diffusion, active_agents=(i, j)),
-                    legal_actions=legal_actions,
-                )
-                pair_term = value_ij - singleton_values[i] - singleton_values[j] + empty_value
+                value_ij = score_of((i, j))
+                # full : Delta_ij = C({i}) + C({j}) - C({i,j}) - C(empty)
+                # empty: Delta_ij = C({i,j}) - C({i}) - C({j}) + C(empty)
+                pair_term = sign * (singleton_values[i] + singleton_values[j] - value_ij - base_value)
                 pair_terms.append(pair_term)
                 pair_metrics.append(pair_term.mean().detach())
 
@@ -971,7 +1073,8 @@ class CCDiffusion(nn.Module):
 
         metrics = {
             "dpc_full_value": full_value.mean().item(),
-            "dpc_empty_value": empty_value.mean().item(),
+            "dpc_base_value": base_value.mean().item(),
+            "dpc_mixed_value": torch.stack([v for v in singleton_values.values()], dim=0).mean().item(),
             "dpc_singleton_credit": torch.stack(singleton_terms, dim=0).mean().item(),
         }
         if pair_metrics:
@@ -1552,6 +1655,10 @@ class CCDiffusion(nn.Module):
         actions_flat = actions_last.view(batch_size, -1)
         next_obs_flat = next_obs_last.view(batch_size, -1)
         next_actions_flat = next_actions_last.view(batch_size, -1)
+        if self.action_smoothing > 0 and self.discrete_action:
+            eps = self.action_smoothing
+            actions_flat = (1 - eps) * actions_flat + eps / self.action_dim
+            next_actions_flat = (1 - eps) * next_actions_flat + eps / self.action_dim
         trajectory_flat = trajectory_conditions.view(batch_size, -1)
 
         # Compute current Q-values (with trajectory encoding)
@@ -1660,7 +1767,7 @@ class CCDiffusion(nn.Module):
         )
 
         illegal_mass = self._illegal_action_mass(actions, legal_actions).detach()
-        if self.discrete_action:
+        if self.discrete_action and self.dpc_target_mode == "onehot":
             with torch.no_grad():
                 actions = self._discrete_scores_to_onehot(actions, legal_actions)
 
@@ -1684,6 +1791,7 @@ class CCDiffusion(nn.Module):
         prefix_anchor_loss = torch.tensor(0.0, device=device)
         rsm_loss = torch.tensor(0.0, device=device)
 
+        prefix_weight_sum = 0.0
         for prefix_idx in prefix_indices:
             prefix_diffusion = diffusion[:, : prefix_idx + 1]
             prefix_score = self._evaluate_pattern_score(
@@ -1694,8 +1802,14 @@ class CCDiffusion(nn.Module):
             )
             prefix_scores.append((prefix_idx, prefix_score))
 
+            if self.dpc_prefix_weight_power > 0:
+                w = ((prefix_idx + 1) / float(diffusion.shape[1])) ** self.dpc_prefix_weight_power
+            else:
+                w = 1.0
+            prefix_weight_sum += w
+
             if self.dpc_prefix_anchor_weight > 0 and prefix_idx != diffusion.shape[1] - 1:
-                prefix_anchor_loss = prefix_anchor_loss + F.mse_loss(prefix_score, q_label)
+                prefix_anchor_loss = prefix_anchor_loss + w * F.mse_loss(prefix_score, q_label)
 
             if self.dpc_rsm_weight > 0:
                 masked_prefix = self._mask_action_diffusion_chain(prefix_diffusion)
@@ -1705,7 +1819,7 @@ class CCDiffusion(nn.Module):
                     masked_prefix,
                     legal_actions=legal_actions,
                 )
-                rsm_loss = rsm_loss + F.mse_loss(masked_score, q_label)
+                rsm_loss = rsm_loss + w * F.mse_loss(masked_score, q_label)
 
         td_loss = torch.tensor(0.0, device=device)
         if len(prefix_scores) > 1:
@@ -1714,10 +1828,11 @@ class CCDiffusion(nn.Module):
                 td_loss = td_loss + F.mse_loss(current_score, next_score.detach())
             td_loss = td_loss / max(1, len(ordered_scores) - 1)
 
+        weight_norm = prefix_weight_sum if prefix_weight_sum > 0 else max(1, len(prefix_scores))
         if self.dpc_prefix_anchor_weight > 0 and prefix_scores:
-            prefix_anchor_loss = prefix_anchor_loss / len(prefix_scores)
+            prefix_anchor_loss = prefix_anchor_loss / weight_norm
         if self.dpc_rsm_weight > 0 and prefix_scores:
-            rsm_loss = rsm_loss / len(prefix_scores)
+            rsm_loss = rsm_loss / weight_norm
 
         total_loss = self.dpc_terminal_weight * terminal_loss
         total_loss = total_loss + self.dpc_td_weight * td_loss
@@ -1806,7 +1921,7 @@ class CCDiffusion(nn.Module):
                     )
             
             else:
-                # Ablation method: Use pretrained q_function directly
+                # Use the pretrained q_function directly
                 # Enable gradients for policy optimization
                 agent_actions = self.conditional_sample(
                     cond,
@@ -1907,10 +2022,23 @@ class CCDiffusion(nn.Module):
         illegal_mass = self._illegal_action_mass(diffusion[:, -1], legal_actions)
 
         objective_terms = []
+        raw_weights = []
         uncertainty_terms = []
         prefix_values = []
         singleton_terms = []
         pair_terms = []
+
+        # One reference chain per update, shared by every prefix step and every
+        # coalition in this update (sliced to the prefix length below).
+        ref_chain = None
+        if self.use_coalition_credit:
+            ref_chain = self._sample_reference_chain(
+                diffusion,
+                cond=cond,
+                obs=obs,
+                returns=condition_returns,
+                legal_actions=legal_actions,
+            )
 
         for prefix_idx in prefix_indices:
             prefix_diffusion = diffusion[:, : prefix_idx + 1]
@@ -1919,6 +2047,7 @@ class CCDiffusion(nn.Module):
                 trajectory_flat,
                 prefix_diffusion,
                 legal_actions=legal_actions,
+                ref_prefix=None if ref_chain is None else ref_chain[:, : prefix_idx + 1],
             )
 
             if self.use_uncertainty_weighting:
@@ -1932,12 +2061,19 @@ class CCDiffusion(nn.Module):
             else:
                 step_weight = torch.ones_like(coalition_objective)
 
-            objective_terms.append((step_weight * coalition_objective).mean())
+            raw_weights.append(step_weight)
+            objective_terms.append(coalition_objective)
             prefix_values.append(coalition_info["dpc_full_value"])
             singleton_terms.append(coalition_info["dpc_singleton_credit"])
             pair_terms.append(coalition_info["dpc_pair_credit"])
 
-        policy_objective = torch.stack(objective_terms).mean()
+        # Normalize the raw weights over all sampled prefixes (all selected
+        # denoising steps x all minibatch elements) to unit mean, then
+        # J_proc = (1/|B|) sum_n (1/|I|) sum_k w~_{k,n} J_{k,n}.
+        weight_stack = torch.stack(raw_weights, dim=0)            # [|I|, B, 1]
+        weight_stack = weight_stack / weight_stack.mean().clamp_min(self.uncertainty_eps)
+        objective_stack = torch.stack(objective_terms, dim=0)      # [|I|, B, 1]
+        policy_objective = (weight_stack * objective_stack).mean()
         policy_loss = -policy_objective + 1e-8
         if self.legal_action_penalty_weight > 0:
             policy_loss = policy_loss + self.legal_action_penalty_weight * illegal_mass
@@ -2207,7 +2343,7 @@ class CCDiffusion(nn.Module):
                 returns_label=returns_label, **kwargs
             )
         else:
-            # Skip pattern_q training in ablation mode
+            # Skip pattern_q training when the pattern objective is disabled
             pattern_q_loss_weighted = torch.tensor(0.0, device=x.device)
             pattern_q_info = {"pattern_q_loss": 0.0}
         
