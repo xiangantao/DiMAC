@@ -1,0 +1,6 @@
+diffuser/datasets/data/
+logs/
+**/__pycache__/
+*.pt
+*.npy
+*.pkl
